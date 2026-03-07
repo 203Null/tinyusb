@@ -37,6 +37,12 @@
 
 #if CFG_TUSB_MCU == OPT_MCU_CH32F20X
   #include <ch32f20x.h>
+#elif CFG_TUSB_MCU == OPT_MCU_CH32L103
+  #include <ch32l103.h>
+  typedef USBFSD_TypeDef USBOTG_FS_TypeDef;
+  #define USBOTG_FS USBFSD
+  #define USBOTG_H_FS USBFSH
+  #define USBHD_IRQn USBFS_IRQn
 #elif CFG_TUSB_MCU == OPT_MCU_CH32V103
   #include <ch32v10x.h>
   typedef struct

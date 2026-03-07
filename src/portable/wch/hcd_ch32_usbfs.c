@@ -33,21 +33,7 @@
 #include "host/hcd.h"
 #include "host/usbh.h"
 #include "host/usbh_pvt.h"
-
-#include "bsp/board_api.h"
-
-#ifdef __GNUC__
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wstrict-prototypes"
-#endif
-
-#include "ch32v20x.h"
-
-#ifdef __GNUC__
-#pragma GCC diagnostic pop
-#endif
-
-#include "ch32v20x_usb.h"
+#include "ch32_usbfs_reg.h"
 
 #define USBFS_RX_BUF_LEN 64
 #define USBFS_TX_BUF_LEN 64
@@ -57,6 +43,12 @@ TU_ATTR_ALIGNED(4) static uint8_t USBFS_TX_Buf[USBFS_TX_BUF_LEN];
 #define USB_XFER_TIMEOUT_MILLIS 100
 // #define USB_INTERRUPT_XFER_TIMEOUT_MILLIS 1
 
+#define USBFS_WAIT_USB_TRANSFER_CNT   1000U
+#define USBFS_CTRL_STAGE_DELAY_US      100U
+#define USBFS_DETACH_CONFIRM_US       2000U
+#define USBFS_TRANS_RESULT_DISCONNECT  0xFEU
+#define USBFS_TRANS_RESULT_TIMEOUT     0xFFU
+
 #define PANIC(...)                            \
   do {                                        \
     printf("%s() L%d: ", __func__, __LINE__); \
@@ -65,6 +57,24 @@ TU_ATTR_ALIGNED(4) static uint8_t USBFS_TX_Buf[USBFS_TX_BUF_LEN];
   } while (false)
 
 #define LOG_CH32_USBFSH(...) TU_LOG3(__VA_ARGS__)
+
+#ifndef CH32_USBFS_HCD_DEBUG
+#define CH32_USBFS_HCD_DEBUG 0
+#endif
+
+#ifndef CH32_USBFS_HOST_CTRL_INIT
+#define CH32_USBFS_HOST_CTRL_INIT 0U
+#endif
+
+#ifndef CH32_USBFS_CORE_CLOCK_HZ
+#define CH32_USBFS_CORE_CLOCK_HZ 48000000UL
+#endif
+
+#if CH32_USBFS_HCD_DEBUG
+#define HLOG(...) do { printf("[HCD] "); printf(__VA_ARGS__); } while (0)
+#else
+#define HLOG(...) do {} while (0)
+#endif
 
 // Busywait for delay microseconds/nanoseconds
 TU_ATTR_ALWAYS_INLINE static inline void loopdelay(uint32_t count) {
@@ -104,6 +114,7 @@ typedef struct usb_current_xfer_st {
   bool is_busy;
   uint8_t dev_addr;
   uint8_t ep_addr;
+  uint8_t retry_count;
   // Xfer started time in millis for timeout
   uint32_t start_ms;
   uint8_t *buffer;
@@ -168,6 +179,16 @@ static void remove_edpt_record_for_device(uint8_t dev_addr) {
   }
 }
 
+static void remove_all_edpt_records(void) {
+  for (size_t i = 0; i < TU_ARRAY_SIZE(usb_edpt_list); i++) {
+    usb_edpt_list[i].configured = false;
+    usb_edpt_list[i].is_nak_pending = false;
+    usb_edpt_list[i].buflen = 0;
+    usb_edpt_list[i].buf = NULL;
+    usb_edpt_list[i].data_toggle = 0;
+  }
+}
+
 // static void dump_edpt_record_list() {
 //     for (size_t i = 0; i < TU_ARRAY_SIZE(usb_edpt_list); i++) {
 //         usb_edpt_t* cur = &usb_edpt_list[i];
@@ -180,6 +201,301 @@ static void remove_edpt_record_for_device(uint8_t dev_addr) {
 // }
 
 static bool interrupt_enabled = false;
+static uint32_t ignore_detach_until_ms = 0;
+static bool port_reset_in_progress = false;
+static bool port_attached_latched = false;
+
+static void hardware_update_port_speed(tusb_speed_t speed);
+static bool hardware_device_attached(void);
+static void hardware_set_port_address_speed(uint8_t dev_addr);
+tusb_speed_t hcd_port_speed_get(uint8_t rhport);
+
+static inline bool hardware_attached_from_mis_st(uint8_t mis_st) {
+  return (mis_st & USBFS_UMS_DEV_ATTACH) != 0;
+}
+
+static inline void hardware_delay_us(uint32_t us) {
+  loopdelay(CH32_USBFS_CORE_CLOCK_HZ / 1000000U * us);
+}
+
+static void reset_current_xfer_state(void) {
+  tu_memclr((void*) &usb_current_xfer_info, sizeof(usb_current_xfer_info));
+}
+
+static void hardware_abort_pending_transfer(void) {
+  USBOTG_H_FS->HOST_EP_PID = 0x00;
+  USBOTG_H_FS->HOST_TX_LEN = 0;
+  USBOTG_H_FS->INT_FG = USBFS_UIF_TRANSFER | USBFS_UIF_HST_SOF | USBFS_UIF_DETECT;
+}
+
+static void cleanup_device_runtime_state(uint8_t dev_addr) {
+  for (size_t i = 0; i < TU_ARRAY_SIZE(usb_edpt_list); i++) {
+    usb_edpt_t* edpt = &usb_edpt_list[i];
+    if (edpt->configured && edpt->dev_addr == dev_addr) {
+      edpt->is_nak_pending = false;
+      edpt->buflen = 0;
+      edpt->buf = NULL;
+      edpt->data_toggle = 0;
+    }
+  }
+
+  if (usb_current_xfer_info.dev_addr == dev_addr) {
+    hardware_abort_pending_transfer();
+    reset_current_xfer_state();
+  }
+}
+
+static void abort_host_runtime_state(void) {
+  hardware_abort_pending_transfer();
+  reset_current_xfer_state();
+  USBOTG_H_FS->DEV_ADDR = 0;
+}
+
+static void cleanup_host_runtime_state(void) {
+  abort_host_runtime_state();
+  remove_all_edpt_records();
+}
+
+static void hardware_disable_root_port(void) {
+  USBOTG_H_FS->HOST_SETUP &= ~(USBFS_UH_SOF_EN | USBFS_UH_PRE_PID_EN);
+  USBOTG_H_FS->HOST_CTRL &= ~(USBFS_UH_PORT_EN | USBFS_UH_LOW_SPEED | USBFS_UH_BUS_RESET);
+  hardware_update_port_speed(TUSB_SPEED_FULL);
+}
+
+static bool hardware_wait_for_attach_stable(uint32_t timeout_ms, uint8_t stable_samples) {
+  uint8_t stable_count = 0;
+
+  while (timeout_ms--) {
+    if (hardware_device_attached()) {
+      if (++stable_count >= stable_samples) {
+        return true;
+      }
+    } else {
+      stable_count = 0;
+    }
+
+    tusb_time_delay_ms_api(1);
+  }
+
+  return false;
+}
+
+static bool hardware_wait_for_detach_stable(uint32_t confirm_us) {
+  const uint32_t sample_us = 250U;
+  uint32_t waited_us = 0;
+
+  while (waited_us < confirm_us) {
+    if (hardware_device_attached()) {
+      return false;
+    }
+
+    hardware_delay_us(sample_us);
+    waited_us += sample_us;
+  }
+
+  return !hardware_device_attached();
+}
+
+static bool hardware_enable_root_port(void) {
+  if (!hardware_wait_for_attach_stable(8, 2)) {
+    hardware_disable_root_port();
+    return false;
+  }
+
+  if ((USBOTG_H_FS->HOST_CTRL & USBFS_UH_PORT_EN) == 0) {
+    hardware_update_port_speed(hcd_port_speed_get(0));
+  }
+
+  USBOTG_H_FS->HOST_CTRL |= USBFS_UH_PORT_EN;
+  USBOTG_H_FS->HOST_SETUP |= USBFS_UH_SOF_EN;
+  return true;
+}
+
+static uint8_t hardware_transact_blocking(uint8_t pid_edpt, uint8_t endp_tog, uint16_t *rx_len_out) {
+  uint8_t retry_count = 0;
+
+  USBOTG_H_FS->HOST_TX_CTRL = endp_tog;
+  USBOTG_H_FS->HOST_RX_CTRL = endp_tog;
+
+  while (retry_count < 10) {
+    uint32_t wait_count = USBFS_WAIT_USB_TRANSFER_CNT;
+    bool count_retry = true;
+
+    USBOTG_H_FS->HOST_EP_PID = pid_edpt;
+    USBOTG_H_FS->INT_FG = USBFS_UIF_TRANSFER;
+
+    while (wait_count-- && ((USBOTG_H_FS->INT_FG & USBFS_UIF_TRANSFER) == 0)) {
+      hardware_delay_us(1);
+    }
+
+    USBOTG_H_FS->HOST_EP_PID = 0x00;
+
+    if ((USBOTG_H_FS->INT_FG & USBFS_UIF_TRANSFER) == 0) {
+      retry_count++;
+      continue;
+    }
+
+    if (rx_len_out) {
+      *rx_len_out = USBOTG_H_FS->RX_LEN;
+    }
+
+    uint8_t status = USBOTG_H_FS->INT_ST;
+    uint8_t response_pid = status & USBFS_UIS_H_RES_MASK;
+    HLOG("BLK XFER: pid_edpt=%02x status=%02x resp=%02x rx_len=%u\r\n",
+         pid_edpt, status, response_pid, rx_len_out ? *rx_len_out : 0);
+
+    if (status & USBFS_UIS_TOG_OK) {
+      return 0;
+    }
+
+    if (response_pid == USB_PID_STALL) {
+      return response_pid;
+    }
+
+    if (response_pid == USB_PID_NAK) {
+      count_retry = false;
+    } else {
+      switch (pid_edpt >> 4) {
+        case USB_PID_SETUP:
+        case USB_PID_OUT:
+          if (response_pid != 0) {
+            return response_pid;
+          }
+          break;
+
+        case USB_PID_IN:
+          if ((response_pid == USB_PID_DATA0) || (response_pid == USB_PID_DATA1)) {
+            return 0;
+          }
+          if (response_pid != 0) {
+            return response_pid;
+          }
+          break;
+
+        default:
+          return 0xFF;
+      }
+    }
+
+    hardware_delay_us(20);
+
+    if (USBOTG_H_FS->INT_FG & USBFS_UIF_DETECT) {
+      hardware_delay_us(200);
+      if ((USBOTG_H_FS->HOST_CTRL & USBFS_UH_PORT_EN) == 0) {
+        return USBFS_TRANS_RESULT_DISCONNECT;
+      }
+      USBOTG_H_FS->INT_FG = USBFS_UIF_DETECT;
+    }
+
+    if (count_retry) {
+      retry_count++;
+    }
+  }
+
+  return USBFS_TRANS_RESULT_TIMEOUT;
+}
+
+static bool ep0_transfer_blocking(uint8_t dev_addr, uint8_t ep_addr, uint8_t *buffer, uint16_t buflen) {
+  usb_edpt_t *edpt_info = get_edpt_record(dev_addr, ep_addr);
+  uint16_t total_xferred = 0;
+  uint8_t ep_num = tu_edpt_number(ep_addr);
+  uint8_t prev_int_en;
+  bool prev_int_state;
+  bool success = true;
+
+  TU_ASSERT(edpt_info != NULL, false);
+  TU_ASSERT(ep_num == 0, false);
+
+  while (usb_current_xfer_info.is_busy) {}
+  usb_current_xfer_info.is_busy = true;
+  usb_current_xfer_info.dev_addr = dev_addr;
+  usb_current_xfer_info.ep_addr = ep_addr;
+  usb_current_xfer_info.retry_count = 0;
+  usb_current_xfer_info.start_ms = tusb_time_millis_api();
+  usb_current_xfer_info.buffer = buffer;
+  usb_current_xfer_info.bufferlen = buflen;
+  usb_current_xfer_info.xferred_len = 0;
+  usb_current_xfer_info.nak_pending = false;
+
+  prev_int_state = interrupt_enabled;
+  prev_int_en = USBOTG_H_FS->INT_EN;
+  hcd_int_disable(0);
+  USBOTG_H_FS->INT_EN &= (uint8_t)~USBFS_UIE_TRANSFER;
+  USBOTG_H_FS->INT_FG = USBFS_UIF_TRANSFER | USBFS_UIF_HST_SOF;
+  hardware_set_port_address_speed(dev_addr);
+
+  if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) {
+    if (buflen == 0) {
+      hardware_delay_us(USBFS_CTRL_STAGE_DELAY_US);
+      uint16_t rx_len = 0;
+      uint8_t result = hardware_transact_blocking((USB_PID_IN << 4) | 0x00,
+                                                  edpt_info->data_toggle ? USBFS_UH_R_TOG : 0,
+                                                  &rx_len);
+      if (result != 0) {
+        success = false;
+      } else {
+        edpt_info->data_toggle ^= 0x01;
+      }
+    } else {
+      while (total_xferred < buflen) {
+      hardware_delay_us(USBFS_CTRL_STAGE_DELAY_US);
+      uint16_t rx_len = 0;
+      uint8_t result = hardware_transact_blocking((USB_PID_IN << 4) | 0x00,
+                                                  edpt_info->data_toggle ? USBFS_UH_R_TOG : 0,
+                                                  &rx_len);
+      if (result != 0) {
+        success = false;
+        break;
+      }
+
+      uint16_t copy_len = TU_MIN((uint16_t)rx_len, (uint16_t)(buflen - total_xferred));
+      memcpy(buffer + total_xferred, USBFS_RX_Buf, copy_len);
+      total_xferred += copy_len;
+      edpt_info->data_toggle ^= 0x01;
+
+      if ((rx_len < edpt_info->max_packet_size) || (total_xferred == buflen)) {
+        break;
+      }
+    }
+    }
+  } else {
+    do {
+      hardware_delay_us(USBFS_CTRL_STAGE_DELAY_US);
+      uint16_t tx_len = TU_MIN(edpt_info->max_packet_size, (uint16_t)(buflen - total_xferred));
+      USBOTG_H_FS->HOST_TX_LEN = tx_len;
+      if (tx_len) {
+        memcpy(USBFS_TX_Buf, buffer + total_xferred, tx_len);
+      }
+
+      uint8_t result = hardware_transact_blocking((USB_PID_OUT << 4) | 0x00,
+                                                  edpt_info->data_toggle ? USBFS_UH_T_TOG : 0,
+                                                  NULL);
+      if (result != 0) {
+        success = false;
+        break;
+      }
+
+      total_xferred += tx_len;
+      edpt_info->data_toggle ^= 0x01;
+    } while (total_xferred < buflen);
+  }
+
+  USBOTG_H_FS->HOST_EP_PID = 0x00;
+  USBOTG_H_FS->INT_FG = USBFS_UIF_TRANSFER | USBFS_UIF_HST_SOF;
+  USBOTG_H_FS->INT_EN = prev_int_en;
+  if (prev_int_state) {
+    hcd_int_enable(0);
+  }
+
+  usb_current_xfer_info.is_busy = false;
+  if (success) {
+    hcd_event_xfer_complete(dev_addr, ep_addr, total_xferred, XFER_RESULT_SUCCESS, false);
+  } else {
+    hcd_event_xfer_complete(dev_addr, ep_addr, total_xferred, XFER_RESULT_FAILED, false);
+  }
+
+  return true;
+}
 
 /** Enable or disable USBFS Host function */
 static void hardware_init_host(bool enabled) {
@@ -191,17 +507,26 @@ static void hardware_init_host(bool enabled) {
 
   if (!enabled) {
     // Disable all feature
+    cleanup_host_runtime_state();
     USBOTG_H_FS->BASE_CTRL = 0;
   } else {
-    // Enable USB Host features
-    // NVIC_DisableIRQ(USBFS_IRQn);
     hcd_int_disable(0);
-    USBOTG_H_FS->BASE_CTRL = USBFS_UC_HOST_MODE | USBFS_UC_INT_BUSY | USBFS_UC_DMA_EN;
+    USBOTG_H_FS->BASE_CTRL = USBFS_UC_HOST_MODE;
+    USBOTG_H_FS->HOST_CTRL = CH32_USBFS_HOST_CTRL_INIT;
+    USBOTG_H_FS->DEV_ADDR = 0;
     USBOTG_H_FS->HOST_EP_MOD = USBFS_UH_EP_TX_EN | USBFS_UH_EP_RX_EN;
     USBOTG_H_FS->HOST_RX_DMA = (uint32_t) USBFS_RX_Buf;
     USBOTG_H_FS->HOST_TX_DMA = (uint32_t) USBFS_TX_Buf;
-    // USBOTG_H_FS->INT_EN = USBFS_UIE_TRANSFER | USBFS_UIE_DETECT;
-    USBOTG_H_FS->INT_EN = USBFS_UIE_DETECT;
+    USBOTG_H_FS->HOST_RX_CTRL = 0;
+    USBOTG_H_FS->HOST_TX_CTRL = 0;
+    USBOTG_H_FS->HOST_SETUP = 0;
+    USBOTG_H_FS->BASE_CTRL = USBFS_UC_HOST_MODE | USBFS_UC_INT_BUSY | USBFS_UC_DMA_EN;
+    USBOTG_H_FS->INT_FG = 0xFF;
+    USBOTG_H_FS->INT_EN = USBFS_UIE_TRANSFER | USBFS_UIE_DETECT;
+    ignore_detach_until_ms = 0;
+    port_reset_in_progress = false;
+    port_attached_latched = false;
+    cleanup_host_runtime_state();
   }
 }
 
@@ -215,16 +540,15 @@ static bool hardware_start_xfer(uint8_t pid, uint8_t ep_addr, uint8_t data_toggl
   //WORKAROUND: For LowSpeed device, insert small delay
   bool is_lowspeed_device = tuh_speed_get(usb_current_xfer_info.dev_addr) == TUSB_SPEED_LOW;
   if (is_lowspeed_device) {
-    //NOTE: worked -> SystemCoreClock / 1000000 * 50, 25
-    //      NOT worked -> 20 and less  (at 144MHz internal clock)
-    loopdelay(SystemCoreClock / 1000000 * 40);
+    //NOTE: worked -> core_clock / 1000000 * 50, 25
+    //      NOT worked -> 20 and less
+    loopdelay(CH32_USBFS_CORE_CLOCK_HZ / 1000000 * 40);
   }
 
   uint8_t pid_edpt = (pid << 4) | (tu_edpt_number(ep_addr) & 0x0f);
   USBOTG_H_FS->HOST_TX_CTRL = (data_toggle != 0) ? USBFS_UH_T_TOG : 0;
   USBOTG_H_FS->HOST_RX_CTRL = (data_toggle != 0) ? USBFS_UH_R_TOG : 0;
   USBOTG_H_FS->HOST_EP_PID = pid_edpt;
-  USBOTG_H_FS->INT_EN |= USBFS_UIE_TRANSFER;
   USBOTG_H_FS->INT_FG = USBFS_UIF_TRANSFER;
   return true;
 }
@@ -267,7 +591,7 @@ static void hardware_set_port_address_speed(uint8_t dev_addr) {
 }
 
 static bool hardware_device_attached(void) {
-  return USBOTG_H_FS->MIS_ST & USBFS_UMS_DEV_ATTACH;
+  return hardware_attached_from_mis_st(USBOTG_H_FS->MIS_ST);
 }
 
 //--------------------------------------------------------------------+
@@ -294,13 +618,13 @@ void hcd_port_reset(uint8_t rhport) {
   (void) rhport;
   LOG_CH32_USBFSH("hcd_port_reset()\r\n");
   int_state_for_portreset = interrupt_enabled;
-  // NVIC_DisableIRQ(USBFS_IRQn);
+  port_reset_in_progress = true;
   hcd_int_disable(rhport);
   hardware_update_device_address(0x00);
-
-  // USBOTG_H_FS->HOST_SETUP = 0x00;
-
+  hardware_disable_root_port();
+  hardware_update_port_speed(TUSB_SPEED_FULL);
   USBOTG_H_FS->HOST_CTRL |= USBFS_UH_BUS_RESET;
+  HLOG("port reset start: HOST_CTRL=%02x MIS_ST=%02x\r\n", USBOTG_H_FS->HOST_CTRL, USBOTG_H_FS->MIS_ST);
 
   return;
 }
@@ -311,18 +635,20 @@ void hcd_port_reset_end(uint8_t rhport) {
 
   USBOTG_H_FS->HOST_CTRL &= ~USBFS_UH_BUS_RESET;
   tusb_time_delay_ms_api(2);
+  port_reset_in_progress = false;
 
-  if ((USBOTG_H_FS->HOST_CTRL & USBFS_UH_PORT_EN) == 0) {
-    if (hcd_port_speed_get(0) == TUSB_SPEED_LOW) {
-      hardware_update_port_speed(TUSB_SPEED_LOW);
-    }
+  bool attached = hardware_enable_root_port();
+  port_attached_latched = attached;
+  if (attached) {
+    ignore_detach_until_ms = tusb_time_millis_api() + 25;
+  } else {
+    ignore_detach_until_ms = 0;
   }
+  HLOG("port reset end: HOST_CTRL=%02x HOST_SETUP=%04x MIS_ST=%02x attached=%u\r\n",
+       USBOTG_H_FS->HOST_CTRL, USBOTG_H_FS->HOST_SETUP, USBOTG_H_FS->MIS_ST, attached ? 1 : 0);
 
-  USBOTG_H_FS->HOST_CTRL |= USBFS_UH_PORT_EN;
-  USBOTG_H_FS->HOST_SETUP |= USBFS_UH_SOF_EN;
-
-  // Suppress the attached event
-  USBOTG_H_FS->INT_FG |= USBFS_UIF_DETECT;
+  // Suppress stale DETECT edge after reset end.
+  USBOTG_H_FS->INT_FG = USBFS_UIF_DETECT;
 
   if (int_state_for_portreset) {
     hcd_int_enable(rhport);
@@ -332,7 +658,8 @@ void hcd_port_reset_end(uint8_t rhport) {
 bool hcd_port_connect_status(uint8_t rhport) {
   (void) rhport;
 
-  return hardware_device_attached();
+  // Report debounced software-latched attach state.
+  return port_attached_latched;
 }
 
 tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
@@ -348,6 +675,7 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
   (void) rhport;
   LOG_CH32_USBFSH("hcd_device_close(%d, 0x%02x)\r\n", rhport, dev_addr);
+  cleanup_device_runtime_state(dev_addr);
   remove_edpt_record_for_device(dev_addr);
 }
 
@@ -394,34 +722,62 @@ static void xfer_retry(void* _params) {
 void hcd_int_handler(uint8_t rhport, bool in_isr) {
   (void) rhport;
   (void) in_isr;
+  bool detect_seen = false;
 
-  if (USBOTG_H_FS->INT_FG & USBFS_UIF_DETECT) {
-    // Clear the flag
-    USBOTG_H_FS->INT_FG = USBFS_UIF_DETECT;
-    // Read the detection state
-    bool attached = hardware_device_attached();
-    LOG_CH32_USBFSH("hcd_int_handler() attached = %d\r\n", attached ? 1 : 0);
-    if (attached) {
-      hcd_event_device_attach(rhport, true);
-    } else {
-      hcd_event_device_remove(rhport, true);
-    }
+  if ((USBOTG_H_FS->INT_FG & USBFS_UIF_HST_SOF) && !(USBOTG_H_FS->INT_FG & USBFS_UIF_TRANSFER)) {
+    USBOTG_H_FS->INT_FG = USBFS_UIF_HST_SOF;
     return;
   }
 
-  if (USBOTG_H_FS->INT_FG & USBFS_UIF_TRANSFER) {
-    // Disable transfer interrupt
-    USBOTG_H_FS->INT_EN &= ~USBFS_UIE_TRANSFER;
-    // Clear the flag
-    // USBOTG_H_FS->INT_FG = USBFS_UIF_TRANSFER;
-    // Copy PID and Endpoint
-    uint8_t pid_edpt = USBOTG_H_FS->HOST_EP_PID;
-    uint8_t status = USBOTG_H_FS->INT_ST;
-    uint8_t dev_addr = USBOTG_H_FS->DEV_ADDR & USBFS_USB_ADDR_MASK;
-    // Clear register to stop transfer
-    // USBOTG_H_FS->HOST_EP_PID = 0x00;
+  if (USBOTG_H_FS->INT_FG & USBFS_UIF_DETECT) {
+    detect_seen = true;
+    // Clear the flag.
+    USBOTG_H_FS->INT_FG = USBFS_UIF_DETECT;
+    if (port_reset_in_progress || (USBOTG_H_FS->HOST_CTRL & USBFS_UH_BUS_RESET)) {
+      HLOG("INT DETECT ignored during BUS_RESET: MIS_ST=%02x HOST_CTRL=%02x\r\n",
+           USBOTG_H_FS->MIS_ST, USBOTG_H_FS->HOST_CTRL);
+    } else {
+      uint8_t mis_st = USBOTG_H_FS->MIS_ST;
+      bool attached = hardware_attached_from_mis_st(mis_st);
+      HLOG("INT DETECT: attached=%u port_en=%u MIS_ST=%02x INT_FG=%02x INT_ST=%02x HOST_CTRL=%02x\r\n",
+           attached ? 1 : 0,
+           (USBOTG_H_FS->HOST_CTRL & USBFS_UH_PORT_EN) ? 1 : 0,
+           mis_st, USBOTG_H_FS->INT_FG, USBOTG_H_FS->INT_ST, USBOTG_H_FS->HOST_CTRL);
 
-    LOG_CH32_USBFSH("hcd_int_handler() pid_edpt=0x%02x\r\n", pid_edpt);
+      if (attached) {
+        if (!port_attached_latched) {
+          port_attached_latched = true;
+          HLOG("DEVICE INSERTED (physical attach)\r\n");
+          hcd_event_device_attach(rhport, true);
+        } else {
+          HLOG("attach level kept high, skip duplicate attach event\r\n");
+        }
+      } else {
+        if (tusb_time_millis_api() < ignore_detach_until_ms) {
+          HLOG("detach ignored in reset settle window\r\n");
+          return;
+        }
+        if (!port_attached_latched) {
+          HLOG("detach while already detached, ignore\r\n");
+        } else if (!hardware_wait_for_detach_stable(USBFS_DETACH_CONFIRM_US)) {
+          HLOG("detach glitch ignored\r\n");
+        } else {
+          port_attached_latched = false;
+          abort_host_runtime_state();
+          hardware_disable_root_port();
+          HLOG("DEVICE REMOVED (physical detach)\r\n");
+          hcd_event_device_remove(rhport, true);
+        }
+      }
+    }
+  }
+
+  if (USBOTG_H_FS->INT_FG & USBFS_UIF_TRANSFER) {
+    uint8_t status = USBOTG_H_FS->INT_ST;
+    USBOTG_H_FS->INT_FG = USBFS_UIF_TRANSFER;
+    uint8_t pid_edpt = USBOTG_H_FS->HOST_EP_PID;
+    uint8_t dev_addr = USBOTG_H_FS->DEV_ADDR & USBFS_USB_ADDR_MASK;
+    USBOTG_H_FS->HOST_EP_PID = 0x00;
 
     uint8_t request_pid = pid_edpt >> 4;
     uint8_t response_pid = status & USBFS_UIS_H_RES_MASK;
@@ -430,9 +786,15 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
       ep_addr |= 0x80;
     }
 
+    if (!usb_current_xfer_info.is_busy) {
+      return;
+    }
+
     usb_edpt_t *edpt_info = get_edpt_record(dev_addr, ep_addr);
     if (edpt_info == NULL) {
-      PANIC("\r\nget_edpt_record(0x%02x, 0x%02x) returned NULL in USBHD_IRQHandler\r\n", dev_addr, ep_addr);
+      usb_current_xfer_info.is_busy = false;
+      hcd_event_xfer_complete(dev_addr, ep_addr, 0, XFER_RESULT_FAILED, in_isr);
+      return;
     }
 
     if (status & USBFS_UIS_TOG_OK) {
@@ -495,6 +857,17 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
         edpt_info->data_toggle = 0;
         hardware_start_xfer(request_pid, ep_addr, 0);
         return;
+      } else if (response_pid == 0x00) {
+        if (++usb_current_xfer_info.retry_count < 10 && port_attached_latched) {
+          loopdelay(CH32_USBFS_CORE_CLOCK_HZ / 1000000 * 20);
+          hardware_start_xfer(request_pid, ep_addr, edpt_info->data_toggle);
+          return;
+        }
+        HLOG("XFER timeout/no-response: pid=%02x ep=%02x retries=%u\r\n",
+             request_pid, ep_addr, usb_current_xfer_info.retry_count);
+        usb_current_xfer_info.is_busy = false;
+        hcd_event_xfer_complete(dev_addr, ep_addr, 0, XFER_RESULT_FAILED, in_isr);
+        return;
       } else if (response_pid == USB_PID_NAK) {
         LOG_CH32_USBFSH("NAK reposense\r\n");
         uint32_t elapsed_time = tusb_time_millis_api() - usb_current_xfer_info.start_ms;
@@ -536,6 +909,8 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
         return;
       }
     }
+  } else if (detect_seen) {
+    return;
   }
 }
 
@@ -572,17 +947,27 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t *b
   (void) rhport;
 
   LOG_CH32_USBFSH("hcd_edpt_xfer(%d, 0x%02x, 0x%02x, ...)\r\n", rhport, dev_addr, ep_addr);
+  usb_edpt_t *edpt_info = get_edpt_record(dev_addr, ep_addr);
+
+  if (!port_attached_latched || edpt_info == NULL) {
+    hcd_event_xfer_complete(dev_addr, ep_addr, 0, XFER_RESULT_FAILED, false);
+    return true;
+  }
+
+  if (tu_edpt_number(ep_addr) == 0) {
+    HLOG("EP0 XFER dev=%u ep=%02x len=%u dir=%s\r\n",
+         dev_addr, ep_addr, buflen, tu_edpt_dir(ep_addr) == TUSB_DIR_IN ? "IN" : "OUT");
+    return ep0_transfer_blocking(dev_addr, ep_addr, buffer, buflen);
+  }
 
   while (usb_current_xfer_info.is_busy) {}
   usb_current_xfer_info.is_busy = true;
-
-  usb_edpt_t *edpt_info = get_edpt_record(dev_addr, ep_addr);
-  TU_ASSERT(edpt_info != NULL);
 
   hardware_set_port_address_speed(dev_addr);
 
   usb_current_xfer_info.dev_addr = dev_addr;
   usb_current_xfer_info.ep_addr = ep_addr;
+  usb_current_xfer_info.retry_count = 0;
   usb_current_xfer_info.buffer = buffer;
   usb_current_xfer_info.bufferlen = buflen;
   usb_current_xfer_info.start_ms = tusb_time_millis_api();
@@ -612,37 +997,63 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
 bool hcd_setup_send(uint8_t rhport, uint8_t dev_addr, uint8_t const setup_packet[8]) {
   (void) rhport;
 
-  while (usb_current_xfer_info.is_busy) {}
-
-  usb_current_xfer_info.is_busy = true;
-
   LOG_CH32_USBFSH("hcd_setup_send(rhport=%d, dev_addr=0x%02x, %p)\r\n", rhport, dev_addr, setup_packet);
-
-  hardware_set_port_address_speed(dev_addr);
+  HLOG("SETUP dev=%u bmReq=%02x bReq=%02x wValue=%02x%02x wIndex=%02x%02x wLen=%02x%02x\r\n",
+       dev_addr, setup_packet[0], setup_packet[1], setup_packet[3], setup_packet[2],
+       setup_packet[5], setup_packet[4], setup_packet[7], setup_packet[6]);
 
   usb_edpt_t *edpt_info_tx = get_edpt_record(dev_addr, 0x00);
   usb_edpt_t *edpt_info_rx = get_edpt_record(dev_addr, 0x80);
-  TU_ASSERT(edpt_info_tx != NULL, false);
-  TU_ASSERT(edpt_info_rx != NULL, false);
+  if (!port_attached_latched || edpt_info_tx == NULL || edpt_info_rx == NULL) {
+    uint8_t ep_addr = (setup_packet[0] & 0x80) ? 0x80 : 0x00;
+    hcd_event_xfer_complete(dev_addr, ep_addr, 0, XFER_RESULT_FAILED, false);
+    return true;
+  }
 
   // Initialize data toggle (SETUP always starts with DATA0)
-  // Data toggle for OUT is toggled in hcd_int_handler()
   edpt_info_tx->data_toggle = 0;
-  // Data toggle for IN must be set 0x01 manually.
-  edpt_info_rx->data_toggle = 0x01;
+  edpt_info_rx->data_toggle = 0;
   const uint16_t setup_packet_datalen = 8;
   memcpy(USBFS_TX_Buf, setup_packet, setup_packet_datalen);
   USBOTG_H_FS->HOST_TX_LEN = setup_packet_datalen;
   uint8_t ep_addr = (setup_packet[0] & 0x80) ? 0x80 : 0x00;
+  bool prev_int_state = interrupt_enabled;
+  uint8_t prev_int_en = USBOTG_H_FS->INT_EN;
+  uint8_t result;
+
+  while (usb_current_xfer_info.is_busy) {}
+  usb_current_xfer_info.is_busy = true;
   usb_current_xfer_info.dev_addr = dev_addr;
   usb_current_xfer_info.ep_addr = ep_addr;
+  usb_current_xfer_info.retry_count = 0;
   usb_current_xfer_info.start_ms = tusb_time_millis_api();
   usb_current_xfer_info.buffer = USBFS_TX_Buf;
   usb_current_xfer_info.bufferlen = setup_packet_datalen;
   usb_current_xfer_info.xferred_len = 0;
   usb_current_xfer_info.nak_pending = false;
 
-  hardware_start_xfer(USB_PID_SETUP, 0, 0);
+  hcd_int_disable(0);
+  USBOTG_H_FS->INT_EN &= (uint8_t)~USBFS_UIE_TRANSFER;
+  USBOTG_H_FS->INT_FG = USBFS_UIF_TRANSFER | USBFS_UIF_HST_SOF;
+  hardware_set_port_address_speed(dev_addr);
+  hardware_delay_us(USBFS_CTRL_STAGE_DELAY_US);
+  result = hardware_transact_blocking((USB_PID_SETUP << 4) | 0x00, 0x00, NULL);
+  USBOTG_H_FS->HOST_EP_PID = 0x00;
+  USBOTG_H_FS->INT_FG = USBFS_UIF_TRANSFER | USBFS_UIF_HST_SOF;
+  USBOTG_H_FS->INT_EN = prev_int_en;
+  if (prev_int_state) {
+    hcd_int_enable(0);
+  }
+
+  usb_current_xfer_info.is_busy = false;
+  if (result == 0) {
+    // Control DATA/STATUS stages start from DATA1 after a successful SETUP.
+    edpt_info_tx->data_toggle = 1;
+    edpt_info_rx->data_toggle = 1;
+    hcd_event_xfer_complete(dev_addr, ep_addr, setup_packet_datalen, XFER_RESULT_SUCCESS, false);
+  } else {
+    hcd_event_xfer_complete(dev_addr, ep_addr, 0, XFER_RESULT_FAILED, false);
+  }
 
   return true;
 }

@@ -1,0 +1,3 @@
+[submodule "hw/mcu/wch/ch32l103"]
+	path = hw/mcu/wch/ch32l103
+	url = https://github.com/openwch/ch32l103

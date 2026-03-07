@@ -125,6 +125,10 @@ static void update_out(uint8_t rhport, uint8_t ep, size_t rx_len) {
 /* public functions */
 bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   (void) rh_init;
+  // force USB SIE reset and clear stale flags/state
+  USBOTG_FS->BASE_CTRL = USBFS_CTRL_RESET_SIE | USBFS_CTRL_CLR_ALL;
+  USBOTG_FS->BASE_CTRL = 0x00;
+
   // init registers
   USBOTG_FS->BASE_CTRL = USBFS_CTRL_SYS_CTRL | USBFS_CTRL_INT_BUSY | USBFS_CTRL_DMA_EN;
   USBOTG_FS->UDEV_CTRL = USBFS_UDEV_CTRL_PD_DIS | USBFS_UDEV_CTRL_PORT_EN;

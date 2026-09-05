@@ -162,6 +162,17 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   return true;
 }
 
+bool dcd_deinit(uint8_t rhport) {
+  dcd_int_disable(rhport);
+  USBOTG_FS->INT_EN = 0;
+  USBOTG_FS->UDEV_CTRL = 0;
+  USBOTG_FS->BASE_CTRL = USBFS_CTRL_RESET_SIE | USBFS_CTRL_CLR_ALL;
+  USBOTG_FS->BASE_CTRL = 0;
+  USBOTG_FS->INT_FG = 0xFF;
+  tu_memclr(&data, sizeof(data));
+  return true;
+}
+
 void dcd_int_handler(uint8_t rhport) {
   (void) rhport;
   uint8_t status = USBOTG_FS->INT_FG;

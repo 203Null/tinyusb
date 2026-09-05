@@ -105,6 +105,7 @@ typedef struct usb_edpt {
 
   bool is_nak_pending;
   uint16_t buflen;
+  uint16_t xferred_len;
   uint8_t* buf;
 } usb_edpt_t;
 
@@ -120,7 +121,6 @@ typedef struct usb_current_xfer_st {
   uint8_t *buffer;
   uint16_t bufferlen;
   uint16_t xferred_len;
-  bool nak_pending;
 } usb_current_xfer_t;
 
 static volatile usb_current_xfer_t usb_current_xfer_info = {};
@@ -415,7 +415,6 @@ static bool ep0_transfer_blocking(uint8_t dev_addr, uint8_t ep_addr, uint8_t *bu
   usb_current_xfer_info.buffer = buffer;
   usb_current_xfer_info.bufferlen = buflen;
   usb_current_xfer_info.xferred_len = 0;
-  usb_current_xfer_info.nak_pending = false;
 
   prev_int_state = interrupt_enabled;
   prev_int_en = USBOTG_H_FS->INT_EN;
@@ -701,9 +700,7 @@ void hcd_int_disable(uint8_t rhport) {
 static void xfer_retry(void* _params) {
   LOG_CH32_USBFSH("xfer_retry()\r\n");
   usb_edpt_t* edpt_info = (usb_edpt_t*)_params;
-  if (usb_current_xfer_info.nak_pending) {
-    usb_current_xfer_info.nak_pending = false;
-    edpt_info->is_nak_pending = false;
+  if (edpt_info->is_nak_pending) {
 
     uint8_t dev_addr = edpt_info->dev_addr;
     uint8_t ep_addr = edpt_info->ep_addr;
@@ -822,6 +819,12 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
         }
         case USB_PID_IN: {
           uint16_t received_len = USBOTG_H_FS->RX_LEN;
+          if (received_len > usb_current_xfer_info.bufferlen) {
+            usb_current_xfer_info.is_busy = false;
+            hcd_event_xfer_complete(dev_addr, ep_addr, 0, XFER_RESULT_FAILED, in_isr);
+            return;
+          }
+          usb_current_xfer_info.bufferlen -= received_len;
           usb_current_xfer_info.xferred_len += received_len;
           uint16_t xferred_len = usb_current_xfer_info.xferred_len;
           LOG_CH32_USBFSH("Read %d bytes\r\n", received_len);
@@ -830,7 +833,7 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
           // }
           memcpy(usb_current_xfer_info.buffer, USBFS_RX_Buf, received_len);
           usb_current_xfer_info.buffer += received_len;
-          if ((received_len < edpt_info->max_packet_size) || (xferred_len == usb_current_xfer_info.bufferlen)) {
+          if ((received_len < edpt_info->max_packet_size) || (usb_current_xfer_info.bufferlen == 0)) {
             // USB device sent all data.
             LOG_CH32_USBFSH("USB_PID_IN completed\r\n");
             usb_current_xfer_info.is_busy = false;
@@ -878,11 +881,9 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
 
         } else {
           usb_current_xfer_info.is_busy = false;
-          usb_current_xfer_info.nak_pending = true;
-
-
           edpt_info->is_nak_pending = true;
           edpt_info->buflen = usb_current_xfer_info.bufferlen;
+          edpt_info->xferred_len = usb_current_xfer_info.xferred_len;
           edpt_info->buf = usb_current_xfer_info.buffer;
 
           hcd_event_t event = {
@@ -971,8 +972,9 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t *b
   usb_current_xfer_info.buffer = buffer;
   usb_current_xfer_info.bufferlen = buflen;
   usb_current_xfer_info.start_ms = tusb_time_millis_api();
-  usb_current_xfer_info.xferred_len = 0;
-  usb_current_xfer_info.nak_pending = false;
+  // A NAK retries the remaining bytes, but completion reports the entire transfer.
+  usb_current_xfer_info.xferred_len = edpt_info->is_nak_pending ? edpt_info->xferred_len : 0;
+  edpt_info->is_nak_pending = false;
 
   if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) {
     LOG_CH32_USBFSH("hcd_edpt_xfer(): READ, dev_addr=0x%02x, ep_addr=0x%02x, len=%d\r\n", dev_addr, ep_addr, buflen);
@@ -1030,7 +1032,6 @@ bool hcd_setup_send(uint8_t rhport, uint8_t dev_addr, uint8_t const setup_packet
   usb_current_xfer_info.buffer = USBFS_TX_Buf;
   usb_current_xfer_info.bufferlen = setup_packet_datalen;
   usb_current_xfer_info.xferred_len = 0;
-  usb_current_xfer_info.nak_pending = false;
 
   hcd_int_disable(0);
   USBOTG_H_FS->INT_EN &= (uint8_t)~USBFS_UIE_TRANSFER;

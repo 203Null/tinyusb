@@ -859,9 +859,9 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
     } else {
       if (response_pid == USB_PID_STALL) {
         LOG_CH32_USBFSH("STALL response\r\n");
-        hcd_edpt_clear_stall(0, dev_addr, ep_addr);
-        edpt_info->data_toggle = 0;
-        hardware_start_xfer(request_pid, ep_addr, 0);
+        usb_current_xfer_info.is_busy = false;
+        hcd_event_xfer_complete(dev_addr, ep_addr, usb_current_xfer_info.xferred_len,
+                               XFER_RESULT_STALLED, in_isr);
         return;
       } else if (response_pid == 0x00) {
         if (++usb_current_xfer_info.retry_count < 10 && port_attached_latched) {
@@ -1064,30 +1064,11 @@ bool hcd_setup_send(uint8_t rhport, uint8_t dev_addr, uint8_t const setup_packet
 
 bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
   (void) rhport;
-  (void) dev_addr;
-  LOG_CH32_USBFSH("hcd_edpt_clear_stall(rhport=%d, dev_addr=0x%02x, ep_addr=0x%02x)\r\n", rhport, dev_addr, ep_addr);
-  uint8_t edpt_num = tu_edpt_number(ep_addr);
-  uint8_t setup_request_clear_stall[8] = {
-      0x02, 0x01, 0x00, 0x00, edpt_num, 0x00, 0x00, 0x00
-  };
-  memcpy(USBFS_TX_Buf, setup_request_clear_stall, 8);
-  USBOTG_H_FS->HOST_TX_LEN = 8;
-
-  bool prev_int_state = interrupt_enabled;
-  hcd_int_disable(0);
-
-  USBOTG_H_FS->HOST_EP_PID = (USB_PID_SETUP << 4) | 0x00;
-  USBOTG_H_FS->INT_FG |= USBFS_UIF_TRANSFER;
-  while ((USBOTG_H_FS->INT_FG & USBFS_UIF_TRANSFER) == 0) {}
-  USBOTG_H_FS->HOST_EP_PID = 0;
-  uint8_t response_pid = USBOTG_H_FS->INT_ST & USBFS_UIS_H_RES_MASK;
-  (void) response_pid;
-  LOG_CH32_USBFSH("hcd_edpt_clear_stall() response pid=0x%02x\r\n", response_pid);
-
-  if (prev_int_state) {
-    hcd_int_enable(0);
-  }
-
+  // The control request belongs to the host stack, not the controller ISR.
+  // This hook only resets the local endpoint state after clearing its halt.
+  usb_edpt_t* ep = get_edpt_record(dev_addr, ep_addr);
+  if (ep == NULL) return false;
+  ep->data_toggle = 0;
   return true;
 }
 

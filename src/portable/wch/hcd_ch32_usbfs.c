@@ -313,11 +313,13 @@ static bool hardware_enable_root_port(void) {
 
 static uint8_t hardware_transact_blocking(uint8_t pid_edpt, uint8_t endp_tog, uint16_t *rx_len_out) {
   uint8_t retry_count = 0;
+  const uint32_t start_ms = tusb_time_millis_api();
 
   USBOTG_H_FS->HOST_TX_CTRL = endp_tog;
   USBOTG_H_FS->HOST_RX_CTRL = endp_tog;
 
-  while (retry_count < 10) {
+  // NAK is not an error, but an unresponsive control endpoint must not hang the task.
+  while (retry_count < 10 && (uint32_t)(tusb_time_millis_api() - start_ms) < 500U) {
     uint32_t wait_count = USBFS_WAIT_USB_TRANSFER_CNT;
     bool count_retry = true;
 
